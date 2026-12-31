@@ -1,65 +1,96 @@
-# LRW v1.3 — Loop–Repel–Write (0-Backprop Online Memory & Exploration PoC)
+# LRW v1.4.2 — Loop–Repel–Write
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![Gates 1–3: ALL-PASS](https://img.shields.io/badge/Real--LLM%200--GT%20Gates%201--3-ALL--PASS-brightgreen.svg)](#2-real-instruct-llm-0-gt-integration--paraphrase-audit-qwen25-15b-instruct-rtx-3060-12gb)
 
-> **Transparency & AI Authorship Disclosure**
-> Almost all of the research in this repository—architectural hypotheses, real-model falsification experiments, mathematical formulations, NumPy/PyTorch reference code, peer-review boundary audits, and the final technical report—was conducted using **Gemini Neon**. My own direct contribution was minimal (high-level direction, running scripts, and publishing everything openly under the MIT License so anyone can reproduce or extend it).
+> **TL;DR:** A lightweight, zero-backpropagation framework unifying **Bounded Recursive Depth (Loop)**, **Token-0-Free Orthogonal Activation Steering (Repel)**, and **Zero-Forgetting 0-GT Continual Consolidation (Write)** on frozen LLMs. Verified end-to-end across **A100/L4 GPUs** and **RTX 3060 12GB (`Qwen2.5-1.5B-Instruct`)**: `100.0±0.0%` 7.75× acyclic loop extrapolation, `164.7×` Token-0 attention-sink fix, **`100.0% (30/30)` unseen 1-Shot Greedy Pass@1** (vs. `0.0%` across all 5 baselines & causal controls), **`0/40 (0.0%)` OOD FPR (`ΔPPL = +0.0000`)**, and **`15/15 (100.0%)` unseen paraphrase transfer with `0/6 (0.0%)` keyword-matched Hard-Negative FPR**.
 
-## Overview
+> **Full AI Attribution Disclosure:** Almost all hypotheses, math, code, falsification audits, and reports in this repository were developed using **Gemini Neon**, with independent external GPU audit (A100 40GB / L4 24GB) and Pillar 1–2 breakthroughs contributed by **Joe (`THiiiRD-v1`, Oneiros)**. Human direction, local RTX 3060 12GB verification, and open-sourcing by **Hayden (`hsping25`)**. MIT License.
 
-**LRW v1.3 (Loop–Repel–Write)** is a CPU-verified Proof-of-Concept and applicability-boundary audit exploring backpropagation-free online memory (`Write`) and inference-time orthogonal exploration (`Repel`), along with a small real-LLM pilot (`Qwen2.5-0.5B / 1.5B`).
+---
 
-A core emphasis of this release is **empirical falsification**: six earlier geometric/second-order designs were tested directly on real pretrained models (`BAAI/bge-large-en-v1.5`, `Qwen/Qwen2.5-1.5B`) or controlled ablations and permanently discarded before arriving at the simplified v1.3 operators.
+## Key Verified Results
 
-## Verified Results (< 1s CPU Reproduction)
+### 1. External GPU Audit (Oneiros, NVIDIA A100 40GB / L4 24GB) — Pillars 1 & 2
+| Pillar / Benchmark | Method | Metric 1 | Metric 2 | Verdict |
+| :--- | :--- | :---: | :---: | :--- |
+| **Pillar 1:** A100 3-Seed Acyclic Extrap. (`H ≤ 4` train) | `Fixed-4L / Fixed-12L` (`134K / 402K`) | `N=20`: `0–5%` | `N=32 (7.75×)`: `0–5%` | OOD collapse |
+| **Pillar 1:** A100 3-Seed Acyclic Extrap. (`H ≤ 4` train) | `Naive Residual LRW-1L` (`33.7K`) | `N=20`: `25.4%` | `N=32 (7.75×)`: `37.9%` | Norm-drift collapse |
+| **Pillar 1:** A100 3-Seed Acyclic Extrap. (`H ≤ 4` train) | **`CRRC-Bounded LRW` (`33.9K`, +128p)** | **`N=20`: `100.0±0.0%`** | **`N=32 (7.75×)`: `100.0±0.0%`** | **All-seed 100%** |
+| **Pillar 2:** `Qwen2.5-1.5B` L18 Long-Form (`80 tok`, `h[1:]`) | `Min-p=0.05` / standard sampling | `Div`: `+0.288` | `BaseNLL`: `1.18–1.20` | Baseline |
+| **Pillar 2:** `Qwen2.5-1.5B` L18 Long-Form (`80 tok`, `h[1:]`) | **`Hybrid Mode-C (12-tok, rel=0.35) + T=0.5`** | **`Div`: `+0.296`** | **`BaseNLL`: `0.86`**, `Rep-4`: `6.1%` | **Pareto dominant** |
 
-All core `Repel–Write` benchmarks run in under 1 second on CPU with pure NumPy (`bench_lrw_v1_3_repro.py`):
+*Token-0 Sink Forensic Finding:* Excising Token 0 (`h[1:]`, norm `11,586.6` vs. content `70.3`, **`164.7×`**) + mean-centering removed the measurement distortion that previously masked long-form diversity.
 
-| Evaluation Axis | Baseline / Comparison | LRW v1.3 (0-Backprop) | Explicit Boundary / Status |
-| :--- | :--- | :--- | :--- |
-| **Non-Oracle 1-Shot Routing (Exp 2, 30% Poison)** | `MLP-TTT+MultiSlot` (`+0.873`), `2nd-Order RLS` (`+0.996`, 16 KB) | **1st-Order `Delta + VerifiedGate + k-PreRoute`**: Stream `+0.956`, 1-Shot **`+0.998`** (`8 KB/slot`) | Verified under **Covariate Shift** only (not pure Concept Drift) |
-| **Step-1 45% Coherent Poisoning (Upgrade 2)** | `NoGate` (`+0.772`), `BlindWarmup` (`+0.747`, backfires) | **`MajorityTrimStaging + Gate` (`B=72`)**: **`+0.927`** (89% prec); 35% poison **`+0.983`** (100% prec) | Requires `L2` unit norm, `p > 0.5` clean majority; vulnerable to `>50%` burst poisoning |
-| **Nonlinear Rule Shift (Upgrade 3, 25% Poison)** | `Single Linear` (`+0.428`), `MLP-TTT+Gate` (`+0.156`, gate starvation) | **`Soft-Blended Delta Atlas`** (12 charts): **`+0.720`** (0-BP) | Verified on piecewise rotation + quadratic shift |
-| **3-Pillar Integration & 0-GT Harvest (1-Bit Only)** | `Naive Coupled Key` (`-0.050`), `Naive Single-Pass` (`+0.155` / `7.3%`) | **Prelude Key** (`+1.000` retention) + **0-GT Bootstrap**: **`+0.028 → +0.866`** (10R); **Discrete Snap**: **`2.0% → 41.0%`** | Polar (`W^T W = I`) is restrictive for non-orthogonal LLM maps (`spectral_clip` included in `lrw_core.py`) |
-| **Real-LLM Orthogonal Repel (Exp 3)** | `Temp T=0.4` (`Div +0.554, Rel +0.100, NLL 1.62`) | **`Random Orth α=1.8 (Greedy)`**: `Div +0.592`, `Rel +0.130`, `NLL 1.60` | **Early short-form pilot only** (`Qwen2.5-0.5B`, 6 prompts × 18 tokens) |
-| **Cycle-Free Loop Extrapolation (Exp 1)** | `Fixed-12L` (402K) vs. `LRW-1L` (33K) on `N=20` cycle-free graph | Unconverged within CPU budget (`H=4`: `42.5%`, `H=8`: `12.2%`) | **Unverified / Deferred** (requires GPU training) |
+### 2. Real Instruct LLM 0-GT Integration & Paraphrase Audit (`Qwen2.5-1.5B-Instruct`, RTX 3060 12GB)
+**Architectural Role Decoupling:** Explore at middle layer `L18` (`Hybrid Mode-C + T=0.5`), then bypass 10 nonlinear blocks to write the exact closed-form minimum-$L_2$-norm causal delta directly on the post-RMSNorm, pre-`lm_head` linear manifold—**0 backprop, 0 ground-truth vectors, 0% KV-cache corruption**.
 
-### Falsification & Tombstone Audit (Permanently Discarded)
-The following 6 designs failed controlled or real-model verification and were permanently removed:
-1. `v5.2` Procrustes Parallel Transport (`bge-large` `1/3` vs. Euclidean `3/3`; `Qwen2.5-1.5B` `0/3`)
-2. `v5.3` `HolCos` Gate (`+0.934 ~ +0.994` false positives even on `0/3` failures in `Qwen2.5-1.5B`)
-3. `v6` Domain-Nullspace Projection (`Qwen2.5-1.5B` 4-domain average dropped `4/12 → 3/12`)
-4. `Post-Loop Logit Repel` (`22.6%`, indistinguishable from random without-replacement lower bound `21.7%`)
-5. `Unsupervised PCA Repel` on real LLMs (lost to both `Random Isotropic Orthogonal` and `Temperature` on `Qwen2.5-1.5B` L18)
-6. `2nd-Order RLS` (beaten in both accuracy and memory by simpler 1st-order `VerifiedDeltaMemory`, eliminating covariance divergence risk)
+| Phase / Gate | Method & Causal Controls | Pass / Routing | BaseNLL / Cosine | Verdict |
+| :--- | :--- | :---: | :---: | :--- |
+| **Phase 1** (`30 Train`, `K=5`) | `Temp T=0.5` / `Min-p=0.05` (`150` gens each) | `0.0% (0/30)` | — | RLHF lock-in |
+| **Gate 1** (`≥40%`, `≥10` harvests) | **`Hybrid Mode-C (rel=0.75) + T=0.5`** | **`83.3% (25/30)`** | `NLL 0.55` (`44` hits) | **PASS** |
+| **Phase 2** (`30 Unseen Test`, `T=0`) | `B0 Base` / `B1 T=0.5` / `B2 Temp-Harvest` | `0.0% (0/30)` | — | Total fail |
+| **Phase 2** (Causal Controls) | `C1 Random-Dir` (matched norm) / `C2 Opposite (-Δ)` | `0.0% (0/30)` | Causal control | `0.0%` separation |
+| **Gate 2** (`+15%p` & beats ctrl) | **`LRW v1.4.2 Pre-Head Dual-Ridge (Greedy)`** | **`100.0% (30/30)`** | **`NLL 0.50`**, `‖Δh̄‖=3.27` | **PASS (`+100%p`)** |
+| **Gate 3** (`40 OOD Prompts`) | **Token-0-free Prelude Key (`τ=0.9921`, train-only)** | **`FPR 0/40 (0.0%)`** | **`AUROC 1.000`**, `ΔPPL=+0.0000` | **PASS** |
+| **Phase 4** (Paraphrase Audit) | `Regime A` (1 template → 3 unseen paraphrases) | `Routed 0/15` | `τ=0.9926` (`Always-On 100%`) | Over-tight |
+| **Phase 4** (`15 Unseen + 6 Hard-Neg`) | **`Regime B` (3 phrasings → 2 unseen paraphrases)** | **`100.0% (15/15)`** | **`Para ≥0.9852` vs `HN ≤0.9621`** | **FPR `0/6`, `0/20`** |
 
-## Repository Contents
+### 3. CPU Continual Core (Exp 2 & Upgrades 2–3, `< 1s`)
+- **Exp 2 Alignment:** At `N=400, η=0.55`, 1st-order Delta reaches **`+0.9956`** vs. 2nd-order RLS `+0.9984` (`-0.0028` gap) at **half memory (`8 KB` vs `16 KB`)** and zero covariance divergence risk.
+- **Step-1 45% Coherent Poisoning Immunity (`Upgrade 2`):** `MajorityTrim + VerifiedGate` (`B=72`) achieves **`+0.927`** (89% precision) vs. `BlindWarmup` `+0.747` and `NoGate` `+0.772` (subject to `p > 0.5`).
+- **Nonlinear Rule Shift (`Upgrade 3`):** Soft-blended `Delta Atlas` (`12` charts, 0-BP) reaches **`+0.720`** vs. `Single Linear` `+0.428` and `Online MLP-TTT+Gate` `+0.156`.
 
-| File | Description | Dependencies / Runtime |
-| :--- | :--- | :--- |
-| `LRW_v1_3_FinalReport.pdf` | Final peer-review revised PoC technical report (Korean, Stage 1–6) | — |
-| `lrw_v1_3_research_journey.md` | Full chronological research log & deployment guide (Korean) | — |
-| `lrw_core.py` | Clean reference implementation of the 4 core modules (`VerifiedDeltaMemory`, `MajorityTrimStagingBuffer`, `SoftBlendedDeltaAtlas`, `ZeroGTBootstrapHarvester` with `spectral_clip`) | `numpy` / `< 0.5s` |
-| `bench_lrw_v1_3_repro.py` | Reproduces all CPU tables & figures from the report (Exp 2, Upgrade 2–3, 0-GT continuous & discrete) | `numpy` / `< 1.0s` |
-| `eval_qwen_orth_pareto.py` | Evaluates `Random Orthogonal (Greedy)` vs. `Temperature / Top-p` 3-axis Pareto curves (`Div`, `Rel`, `BaseNLL` with mean ± std) on Hugging Face LLMs | `torch`, `transformers` / ~5 min CPU, ~30s GPU |
+### 4. Falsification & Tombstone Audit (`#1–#7`)
+Seven hypotheses were permanently tombstoned by real-model falsification: `(1)` v5.2 Procrustes PT, `(2)` v5.3 HolCos gate, `(3)` v6 Domain-Nullspace, `(4)` Post-Loop Logit Repel, `(5)` LLM Unsup PCA Repel, `(6)` 2nd-order RLS, and **`(7) [NEW]` Single-layer `L18` post-token hidden delta (`h_pass - h_base`) at `t=0`**—on RTX 3060 causal controls, `+v12 (2/6)` lost to both matched-norm `Random (3/6)` and opposite `-v12 (4/6)`.
+
+---
+
+## Repository Structure
+```text
+lrw/
+├── README.md                            # Project overview & verified results
+├── LICENSE                              # MIT License
+├── requirements.txt                     # Python dependencies
+├── lrw_core_v1_4.py                     # Unified v1.4 core library + <1s CPU self-test
+├── lrw_live_cli_demo.py                 # Live interactive RTX 3060 playground (Regime B, ~25s harvest)
+├── exp_lrw_v1_4_instruct_0gt.py         # Full Stage 2 Qwen2.5-1.5B-Instruct 0-GT + causal controls
+├── bench_lrw_v1_3_repro.py              # Full CPU continual-core benchmark (<1s, NumPy)
+├── eval_qwen_orth_pareto.py             # Real-LLM orthogonal repel Pareto evaluation
+├── reports/
+│   ├── LRW_v1_4_FinalReport_EN.pdf      # 4-page Final Technical Report (English)
+│   └── LRW_v1_4_FinalReport_KO.pdf      # 4-page Final Technical Report (Korean)
+└── docs/
+    ├── LRW_v1_4_Research_Journey.md     # Complete v1.0 -> v1.4.2 forensic research chronicle
+    └── LRW_v1_4_Interactive_Lab.html    # Zero-install interactive browser simulator (open locally or via GitHub Pages)
+```
+
+---
 
 ## Quick Start
-
 ```bash
 pip install -r requirements.txt
 
-# 1. Self-test the core reference library (pure NumPy)
-python3 lrw_core.py
+# 1) Core library self-test & CPU continual-core benchmark (< 1s, CPU only)
+python lrw_core_v1_4.py
+python bench_lrw_v1_3_repro.py
 
-# 2. Reproduce all CPU benchmark results from the report (< 1 second)
-python3 bench_lrw_v1_3_repro.py
+# 2) Live Interactive Playground on Qwen2.5-1.5B-Instruct (RTX 3060 / CUDA, ~25s auto-harvest)
+python lrw_live_cli_demo.py
 
-# 3. Run the real-LLM Pareto pilot (CPU) or scale up on GPU
-python3 eval_qwen_orth_pareto.py --model Qwen/Qwen2.5-0.5B --device cpu --max-new-tokens 18
-# GPU scale-up example:
-# python3 eval_qwen_orth_pareto.py --model Qwen/Qwen2.5-1.5B --device cuda --max-new-tokens 100 --num-paths 5
+# 3) Full 0-GT Gates 1–3 + Causal Controls Reproduction (RTX 3060 / CUDA)
+python exp_lrw_v1_4_instruct_0gt.py
 ```
+> **Interactive Browser Lab:** Open `docs/LRW_v1_4_Interactive_Lab.html` directly in any browser (or enable GitHub Pages on `/docs`) to interactively explore Pillar 1 bounded recursion, Step-1 45% poisoning dynamics, and Regime A vs. Regime B paraphrase routing.
 
-## License
+---
 
-Released under the [MIT License](LICENSE). Free to use, modify, reproduce, and critique.
+## Honest Scope & Future Work
+- **Current scope:** Real-LLM 0-GT transfer is explicitly scoped to opening decision-boundary (`t=0`) behavioral overrides and Covariate-Shift routing.
+- **Next steps:** (1) Multi-position 0-BP writing for mid-sequence (`t ≥ 15`) constraint violations, (2) post-hoc feedback routing for pure Concept Drift under identical prompts, and (3) scaling to 7B+ models with executable code and math verifiers.
+
+---
+
+## Related Project
+- **CRRC (Cache-Resident Recursive Co-Processor):** https://github.com/hsping25/crrc
